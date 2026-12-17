@@ -38,6 +38,7 @@ export PUBLIC_HOST_RESOLVED="$PUBLIC_HOST"
 export CARRIER_MODE
 
 mkdir -p /etc/tproxy-server /etc/caddy
+chmod 0700 /etc/tproxy-server
 
 python3 - "$TPROXY_SECRET" "$MTPROXY_USER_SECRET" <<'PY'
 import hashlib, json, os, sys
@@ -63,6 +64,7 @@ config_data = {
 }
 with open("/etc/tproxy-server/config.json", "w", encoding="utf-8") as f:
     json.dump(config_data, f, indent=2)
+os.chmod("/etc/tproxy-server/config.json", 0o600)
 
 profiles_data = {
     "profiles": [
@@ -76,10 +78,12 @@ profiles_data = {
 }
 with open("/etc/tproxy-server/profiles.json", "w", encoding="utf-8") as f:
     json.dump(profiles_data, f, indent=2)
+os.chmod("/etc/tproxy-server/profiles.json", 0o600)
 
 mtproxy_cfg = f'''PORT = 2398
 LISTEN_ADDR_IPV4 = "127.0.0.1"
 LISTEN_ADDR_IPV6 = ""
+TLS_DOMAIN = "www.cloudflare.com"
 USERS = {{
     "default": "{mtproxy_secret}",
 }}
