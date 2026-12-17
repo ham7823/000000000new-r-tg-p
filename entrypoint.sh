@@ -5,13 +5,26 @@ PORT="${PORT:-10000}"
 CARRIER_MODE="${CARRIER_MODE:-websocket}"
 PING_INTERVAL_MINUTES="${PING_INTERVAL_MINUTES:-13}"
 
-RAW_HOST="${PUBLIC_HOSTNAME:-${RENDER_EXTERNAL_URL:-}}"
-RAW_HOST="${RAW_HOST#https://}"
-RAW_HOST="${RAW_HOST#http://}"
-PUBLIC_HOST="${RAW_HOST%%/*}"
-if [ -z "$PUBLIC_HOST" ]; then
-  PUBLIC_HOST="localhost"
+RAW_RENDER="${RENDER_EXTERNAL_URL:-}"
+RAW_RENDER="${RAW_RENDER#https://}"
+RAW_RENDER="${RAW_RENDER#http://}"
+RENDER_HOST="$(echo "${RAW_RENDER%%/*}" | tr '[:upper:]' '[:lower:]')"
+
+RAW_WORKER="${WORKER_HOSTNAME:-${PUBLIC_HOSTNAME:-}}"
+RAW_WORKER="${RAW_WORKER#https://}"
+RAW_WORKER="${RAW_WORKER#http://}"
+WORKER_HOST="$(echo "${RAW_WORKER%%/*}" | tr '[:upper:]' '[:lower:]')"
+
+if [ -z "$RENDER_HOST" ] && [ -n "$WORKER_HOST" ]; then
+  RENDER_HOST="$WORKER_HOST"
+  WORKER_HOST=""
+fi
+if [ -z "$RENDER_HOST" ]; then
+  RENDER_HOST="localhost"
   echo "[WARN] RENDER_EXTERNAL_URL / PUBLIC_HOSTNAME is not set."
+fi
+if [ "$WORKER_HOST" = "$RENDER_HOST" ]; then
+  WORKER_HOST=""
 fi
 
 SECRET="${PROXY_SECRET:-}"
@@ -34,7 +47,8 @@ else
   echo "[INFO] Converted custom PROXY_SECRET passphrase into 32-char hex secret: $TPROXY_SECRET"
 fi
 
-export PUBLIC_HOST_RESOLVED="$PUBLIC_HOST"
+export RENDER_HOST_RESOLVED="$RENDER_HOST"
+export WORKER_HOST_RESOLVED="$WORKER_HOST"
 export CARRIER_MODE
 
 mkdir -p /etc/tproxy-server /etc/caddy
@@ -45,26 +59,14 @@ import hashlib, json, os, sys
 
 tproxy_secret = sys.argv[1]
 mtproxy_secret = sys.argv[2]
-public_host = os.environ["PUBLIC_HOST_RESOLVED"]
+render_host = os.environ["RENDER_HOST_RESOLVED"]
+worker_host = os.environ["WORKER_HOST_RESOLVED"]
 carrier_mode = os.environ["CARRIER_MODE"]
 
 token_key = hashlib.sha256(("tproxy-token-key:" + tproxy_secret).encode("utf-8")).digest()
 with open("/etc/tproxy-server/token.key", "wb") as f:
     f.write(token_key)
 os.chmod("/etc/tproxy-server/token.key", 0o600)
-
-config_data = {
-    "public_hostname": public_host,
-    "base_path": "",
-    "listen": "127.0.0.1:8080",
-    "admin_listen": "127.0.0.1:8081",
-    "public_dir": "/srv/tproxy-site",
-    "token_key_file": "/etc/tproxy-server/token.key",
-    "profiles_file": "/etc/tproxy-server/profiles.json",
-}
-with open("/etc/tproxy-server/config.json", "w", encoding="utf-8") as f:
-    json.dump(config_data, f, indent=2)
-os.chmod("/etc/tproxy-server/config.json", 0o600)
 
 profiles_data = {
     "profiles": [
@@ -79,6 +81,35 @@ profiles_data = {
 with open("/etc/tproxy-server/profiles.json", "w", encoding="utf-8") as f:
     json.dump(profiles_data, f, indent=2)
 os.chmod("/etc/tproxy-server/profiles.json", 0o600)
+
+def write_tproxy_config(path, hostname, listen_addr, admin_addr):
+    cfg = {
+        "public_hostname": hostname,
+        "base_path": "",
+        "listen": listen_addr,
+        "admin_listen": admin_addr,
+        "public_dir": "/srv/tproxy-site",
+        "token_key_file": "/etc/tproxy-server/token.key",
+        "profiles_file": "/etc/tproxy-server/profiles.json",
+    }
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    os.chmod(path, 0o600)
+
+write_tproxy_config(
+    "/etc/tproxy-server/config-render.json",
+    render_host,
+    "127.0.0.1:8080",
+    "127.0.0.1:8081",
+)
+
+if worker_host:
+    write_tproxy_config(
+        "/etc/tproxy-server/config-worker.json",
+        worker_host,
+        "127.0.0.1:8090",
+        "127.0.0.1:8091",
+    )
 
 mtproxy_cfg = f'''PORT = 2398
 LISTEN_ADDR_IPV4 = "127.0.0.1"
@@ -97,16 +128,42 @@ with open("/opt/mtprotoproxy/config.py", "w", encoding="utf-8") as f:
     f.write(mtproxy_cfg)
 PY
 
-cat > /etc/caddy/Caddyfile <<EOF
+if [ -n "$WORKER_HOST" ]; then
+  cat > /etc/caddy/Caddyfile <<EOF
 {
     auto_https off
     admin off
 }
 
 :${PORT} {
-    reverse_proxy 127.0.0.1:8080
+    @worker header X-Public-Host ${WORKER_HOST}
+    handle @worker {
+        reverse_proxy 127.0.0.1:8090 {
+            header_up Host ${WORKER_HOST}
+            header_up -X-Public-Host
+        }
+    }
+    handle {
+        reverse_proxy 127.0.0.1:8080 {
+            header_up Host ${RENDER_HOST}
+        }
+    }
 }
 EOF
+else
+  cat > /etc/caddy/Caddyfile <<EOF
+{
+    auto_https off
+    admin off
+}
+
+:${PORT} {
+    reverse_proxy 127.0.0.1:8080 {
+        header_up Host ${RENDER_HOST}
+    }
+}
+EOF
+fi
 
 wait_for_port() {
   local host="$1"
@@ -131,18 +188,26 @@ echo "[INFO] Starting mtprotoproxy backend on 127.0.0.1:2398..."
 MT_PID=$!
 wait_for_port 127.0.0.1 2398 "mtprotoproxy"
 
-echo "[INFO] Starting tproxy-server relay on 127.0.0.1:8080..."
-/usr/local/bin/tproxy-server -config /etc/tproxy-server/config.json &
-TP_PID=$!
-wait_for_port 127.0.0.1 8080 "tproxy-server"
+echo "[INFO] Starting tproxy-server (Render host: ${RENDER_HOST}) on 127.0.0.1:8080..."
+/usr/local/bin/tproxy-server -config /etc/tproxy-server/config-render.json &
+TP_RENDER_PID=$!
+wait_for_port 127.0.0.1 8080 "tproxy-server (render)"
+
+TP_WORKER_PID=""
+if [ -n "$WORKER_HOST" ]; then
+  echo "[INFO] Starting tproxy-server (Worker host: ${WORKER_HOST}) on 127.0.0.1:8090..."
+  /usr/local/bin/tproxy-server -config /etc/tproxy-server/config-worker.json &
+  TP_WORKER_PID=$!
+  wait_for_port 127.0.0.1 8090 "tproxy-server (worker)"
+fi
 
 caddy run --config /etc/caddy/Caddyfile --adapter caddyfile &
 CADDY_PID=$!
 
-# Render anti-sleep self-ping loop
+# Render anti-sleep self-ping loop (always ping Render's own URL directly)
 KEEPALIVE_PID=""
-if [ "$PUBLIC_HOST" != "localhost" ]; then
-  python3 - "$PUBLIC_HOST" "$PING_INTERVAL_MINUTES" <<'PY' &
+if [ "$RENDER_HOST" != "localhost" ]; then
+  python3 - "$RENDER_HOST" "$PING_INTERVAL_MINUTES" <<'PY' &
 import sys, time, urllib.request
 host = sys.argv[1]
 try:
@@ -164,25 +229,36 @@ fi
 
 echo "============================================================"
 echo "Telegram WEB Proxy on Render is READY!"
-echo "Host         : ${PUBLIC_HOST}"
 echo "Carrier Mode : ${CARRIER_MODE}"
 echo "Ping Every   : ${PING_INTERVAL_MINUTES} min"
 echo "Secret       : ${TPROXY_SECRET}"
-echo "Web Link     : https://t.me/webproxy?server=${PUBLIC_HOST}&secret=${TPROXY_SECRET}"
-echo "App Link     : tg://webproxy?server=${PUBLIC_HOST}&secret=${TPROXY_SECRET}"
+echo "--- Direct Render Link (ADSL / Direct) ---"
+echo "Web Link     : https://t.me/webproxy?server=${RENDER_HOST}&secret=${TPROXY_SECRET}"
+echo "App Link     : tg://webproxy?server=${RENDER_HOST}&secret=${TPROXY_SECRET}"
+if [ -n "$WORKER_HOST" ]; then
+  echo "--- Cloudflare Worker Link (Mobile / Dual) ---"
+  echo "Web Link     : https://t.me/webproxy?server=${WORKER_HOST}&secret=${TPROXY_SECRET}"
+  echo "App Link     : tg://webproxy?server=${WORKER_HOST}&secret=${TPROXY_SECRET}"
+fi
 echo "============================================================"
 
 cleanup() {
-  kill "$CADDY_PID" "$TP_PID" "$MT_PID" ${KEEPALIVE_PID:+"$KEEPALIVE_PID"} 2>/dev/null || true
+  kill "$CADDY_PID" "$TP_RENDER_PID" "$MT_PID" ${TP_WORKER_PID:+"$TP_WORKER_PID"} ${KEEPALIVE_PID:+"$KEEPALIVE_PID"} 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 
-wait -n "$MT_PID" "$TP_PID" "$CADDY_PID"
+if [ -n "$TP_WORKER_PID" ]; then
+  wait -n "$MT_PID" "$TP_RENDER_PID" "$TP_WORKER_PID" "$CADDY_PID"
+else
+  wait -n "$MT_PID" "$TP_RENDER_PID" "$CADDY_PID"
+fi
 STATUS=$?
 if ! kill -0 "$MT_PID" 2>/dev/null; then
   echo "[ERROR] mtprotoproxy exited with status $STATUS"
-elif ! kill -0 "$TP_PID" 2>/dev/null; then
-  echo "[ERROR] tproxy-server exited with status $STATUS"
+elif ! kill -0 "$TP_RENDER_PID" 2>/dev/null; then
+  echo "[ERROR] tproxy-server (render) exited with status $STATUS"
+elif [ -n "$TP_WORKER_PID" ] && ! kill -0 "$TP_WORKER_PID" 2>/dev/null; then
+  echo "[ERROR] tproxy-server (worker) exited with status $STATUS"
 elif ! kill -0 "$CADDY_PID" 2>/dev/null; then
   echo "[ERROR] caddy exited with status $STATUS"
 fi
